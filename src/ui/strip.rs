@@ -18,6 +18,7 @@ pub const LAYOUT: u32 = 0x8003;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Screens {
+    width: i32,
     primary: Option<Placement>,
     secondary: Option<Placement>,
 }
@@ -43,7 +44,7 @@ thread_local! {
     static TRANSPARENT:Cell<bool>=const{Cell::new(true)};
     static SECONDARY:Cell<bool>=const{Cell::new(true)};
     static UPDATES:RefCell<Option<Receiver<Screens>>>=const{RefCell::new(None)};
-    static REQUESTS:RefCell<Option<SyncSender<()>>>=const{RefCell::new(None)};
+    static REQUESTS:RefCell<Option<SyncSender<i32>>>=const{RefCell::new(None)};
 }
 pub fn append_screens(menu: H) {
     let other = SECONDARY.get();
@@ -192,18 +193,24 @@ pub fn layout() {
     if panel.is_null() {
         return;
     }
+    let width = VIEW.with_borrow(|v| v.selection.width());
     let mut fresh = false;
     UPDATES.with_borrow(|updates| {
         if let Some(rx) = updates {
             while let Ok(pos) = rx.try_recv() {
-                fresh = true;
-                POS.set(pos)
+                if pos.width == width {
+                    fresh = true;
+                    POS.set(pos)
+                } else {
+                    // A newer selection may have arrived while the scan was queued.
+                    changed();
+                }
             }
         }
     });
     let shown = visible();
     let preferred = SECONDARY.get();
-    let inline = if ABOVE.get() {
+    let inline = if ABOVE.get() || POS.get().width != width {
         None
     } else {
         POS.get().usable(preferred, |p| target(p).is_some())
@@ -212,7 +219,7 @@ pub fn layout() {
     let placement = inline.or_else(|| {
         [preferred, !preferred]
             .into_iter()
-            .filter_map(geometry::above)
+            .filter_map(|secondary| geometry::above(secondary, width))
             .find(|p| target(*p).is_some())
     });
     unsafe {
@@ -256,7 +263,7 @@ pub fn layout() {
 pub fn start(owner: H) {
     OWNER.set(owner);
     unsafe {
-        let name = wide("DeviceMonitorStrip069");
+        let name = wide("DeviceMonitorStrip070");
         let instance = GetModuleHandleW(null());
         let class = Class {
             style: 3,
@@ -305,10 +312,11 @@ pub fn start(owner: H) {
             let Some(com) = geometry::Apartment::init() else {
                 return;
             };
-            while work.recv().is_ok() {
+            while let Ok(width) = work.recv() {
                 let placement = Screens {
-                    primary: geometry::locate(&com, false),
-                    secondary: geometry::locate(&com, true),
+                    width,
+                    primary: geometry::locate(&com, false, width),
+                    secondary: geometry::locate(&com, true, width),
                 };
                 if tx.send(placement).is_err() {
                     break;
@@ -365,6 +373,7 @@ mod tests {
             area: Rect::default(),
         };
         let mut screens = Screens {
+            width: 234,
             primary: Some(p),
             secondary: None,
         };
@@ -471,19 +480,62 @@ mod tests {
             assert_eq!(r, active.area);
             if let (Some(first), Some(second)) = (screens.primary, screens.secondary) {
                 assert_ne!(first.bar, second.bar);
-                assert_eq!(r, second.area);
-                select_screen(false);
-                assert_ne!(GetWindowRect(panel, &mut r), 0);
-                assert_eq!(r, first.area);
-                select_screen(true);
-                assert_ne!(GetWindowRect(panel, &mut r), 0);
-                assert_eq!(r, second.area);
+                // A fullscreen application can take either screen during the test.
+                // Verify fallback only if the preferred monitor is actually covered.
+                for (secondary, preferred, other) in [(false, first, second), (true, second, first)]
+                {
+                    select_screen(secondary);
+                    assert_eq!(SECONDARY.get(), secondary);
+                    assert_ne!(GetWindowRect(panel, &mut r), 0);
+                    let bar = preferred.bar as H;
+                    let mut monitor = Monitor {
+                        size: size_of::<Monitor>() as u32,
+                        ..Monitor::default()
+                    };
+                    assert_ne!(GetMonitorInfoW(MonitorFromWindow(bar, 0), &mut monitor), 0);
+                    let covered = fullscreen(bar, monitor.screen);
+                    println!("Secondary={secondary}, fullscreen={covered}, actual={r:?}");
+                    assert_eq!(r, if covered { other.area } else { preferred.area });
+                }
             }
             SendMessageW(h, 0x112, 0xf020, 0);
             assert_eq!(IsWindowVisible(h), 0);
             assert!(visible());
             SendMessageW(panel, 0x202, 0, 0);
             assert_ne!(IsWindowVisible(h), 0);
+            // Hide the first three devices using the same commands as the
+            // popup. The worker may still have an older width queued.
+            use crate::ui::devices;
+            for id in 40..43 {
+                devices::command(h, id);
+            }
+            let selection = devices::Selection::load();
+            assert_eq!(selection.indices().collect::<Vec<_>>(), [3]);
+            assert_eq!(VIEW.with_borrow(|v| v.selection), selection);
+            for _ in 0..120 {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, 1) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                if POS.get().width == selection.width() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(POS.get().width, 78);
+            assert!(visible() && redraw());
+            let single = POS.get().usable(true, |p| target(p).is_some()).unwrap();
+            assert_ne!(GetWindowRect(panel, &mut r), 0);
+            assert_eq!(r, single.area);
+            let dpi = GetDpiForWindow(single.bar as H) as i32;
+            assert_eq!(r.right - r.left, (78 * dpi + 48) / 96);
+            let mut client = Rect::default();
+            GetClientRect(h, &mut client);
+            assert_eq!(client.bottom, (324 * GetDpiForWindow(h) as i32 + 48) / 96);
+            println!(
+                "HyperX only: width {}, dashboard height {}",
+                r.right - r.left,
+                client.bottom
+            );
             stop();
             assert_eq!(events::active_hooks(), 0);
             assert!(!visible());

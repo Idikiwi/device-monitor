@@ -120,7 +120,7 @@ fn scan() {
         REQUESTS.with_borrow(|sender| {
             if let Some(tx) = sender {
                 // At most one additional scan queued while Explorer is busy.
-                let _ = tx.try_send(());
+                let _ = tx.try_send(crate::ui::VIEW.with_borrow(|v| v.selection.width()));
                 LAST.set(Some(Instant::now()));
             }
         });

@@ -6,6 +6,7 @@ Monitor de batería para Windows 11 x64, escrito en Rust. Muestra el mouse, los 
 | --- | --- | --- |
 | Logitech PRO X2 SUPERSTRIKE | Receptor LIGHTSPEED | Porcentaje reportado por HID++ cuando está disponible |
 | Logitech PRO X Wireless | Receptor USB | Estimación por voltaje durante la descarga |
+| HyperX Cloud II Wireless | Receptor USB Kingston o HP | Consulta HID de porcentaje, pendiente de verificación con el receptor físico |
 | PlayStation DualSense | USB o Bluetooth | Estimación por tramos y estado de carga |
 
 El símbolo ≈ identifica las estimaciones. Una raya indica que falta una lectura válida. La barra cambia a rojo si queda un 20 % o menos y el dispositivo está descargando.
@@ -24,8 +25,10 @@ El ejecutable se genera sin firma. El icono está integrado. En la sección [Com
 
 ## Controles
 
+- Abre **Mostrar dispositivos** desde F10, el botón de ajustes o el menú de clic derecho de la franja o del icono de respaldo. Marca o desmarca cada modelo. Puedes dejar solo los HyperX. Siempre queda al menos uno visible y puedes volver a marcar cualquiera aunque esté desconectado.
+- La selección se recuerda por usuario en `%LOCALAPPDATA%\DeviceMonitor\visible-v1.bin`. Guarda un byte al cambiar la selección. Al abrir sin preferencias válidas se muestran los cuatro modelos. La ventana, la franja y el icono de respaldo se adaptan a la selección. A partir de la siguiente ronda la interfaz gráfica omite las consultas a los modelos ocultos. El diagnóstico de consola conserva sus propios filtros.
 - Flecha circular o F5 para repetir la lectura. Mientras se consulta, se mantienen visibles los datos de la ronda anterior. Las consultas se ejecutan en segundo plano sin solaparse.
-- Botón de ajustes o F10 para elegir 15, 30, 60 o 120 segundos y activar «Siempre visible». Los ajustes duran hasta que cierres la aplicación. El valor inicial es 30 segundos.
+- Botón de ajustes o F10 para elegir 15, 30, 60 o 120 segundos y activar «Siempre visible». El intervalo y «Siempre visible» duran hasta que cierres la aplicación. El valor inicial es 30 segundos.
 - Arrastra la barra de título para mover la ventana.
 
 ## Franja única en la barra de tareas
@@ -61,12 +64,19 @@ Los argumentos abren el modo de texto sin ventana gráfica. En PowerShell utiliz
 .\device-monitor.exe --once | Out-Host
 .\device-monitor.exe --diagnostico --mouse | Out-Host
 .\device-monitor.exe --diagnostico --audifonos | Out-Host
+.\device-monitor.exe --diagnostico --hyperx | Out-Host
 .\device-monitor.exe --diagnostico --dualsense | Out-Host
 .\device-monitor.exe --diagnostico --dualsense --pasivo | Out-Host
 .\device-monitor.exe --watch=2 | Out-Host
 ~~~
 
 El monitor espera 30 segundos entre rondas. Cada ronda vuelve a detectar las interfaces y obtiene muestras nuevas. Si un receptor deja de contestar aparece «Sin datos». Esto también puede ocurrir en suspensión. No se guarda un historial. El diagnóstico muestra identificadores de funciones HID++, sin rutas de hardware ni informes de botones.
+
+## HyperX Cloud II Wireless
+
+Conecta el receptor USB, enciende los audífonos, marca «HyperX Cloud II Wireless» y pulsa F5. En la franja el icono naranja corresponde a HyperX y el azul a Logitech. Para comprobar la lectura, compárala con NGENUITY si está disponible. Prueba también al apagar los audífonos y al desconectar el receptor. Si no hay lectura, ejecuta el diagnóstico con `--hyperx` para ver el modelo y las capacidades HID. `--audifonos` sigue seleccionando los Logitech.
+
+La consulta experimental distingue Kingston 0951:1718 (uso FF13:0001) y HP 03F0:0696 o 03F0:018B (uso FF90:0303). Solo envía la consulta de nivel BB 02, comprueba la cabecera y acepta el porcentaje del octavo byte en el rango 0 a 100. Descarta un posible eco vacío de HP. No deduce si está cargando. Un receptor que no responde o una interfaz desconocida deja el nivel sin datos. No se ha verificado la lectura física en estos receptores.
 
 ## Interpretación
 
@@ -81,7 +91,7 @@ Si el receptor de los PRO X Wireless devuelve el error HID++ 0x05, la ventana mu
 
 ## Límites y privacidad
 
-Sin servicios, red, telemetría, cambios de inicio de Windows ni escritura de ajustes. Se envían consultas HID++ de identificación y batería a las interfaces Logitech seleccionadas. El DualSense se abre en modo de lectura compartida. La solicitud GET_FEATURE puede cambiar el formato de entrada hasta que se apague el mando. No se envían informes de salida ni SET_FEATURE al mando. Hay espera limitada y cancelación de E/S pendiente. La finalización de una cancelación depende del controlador de Windows.
+Sin servicios, red, telemetría ni cambios de inicio de Windows. Solo se guarda la selección local de modelos visibles. La consulta HyperX no modifica la configuración del receptor. Se envían consultas HID++ de identificación y batería a las interfaces Logitech seleccionadas. El DualSense se abre en modo de lectura compartida. La solicitud GET_FEATURE puede cambiar el formato de entrada hasta que se apague el mando. No se envían informes de salida ni SET_FEATURE al mando. Hay espera limitada y cancelación de E/S pendiente. La finalización de una cancelación depende del controlador de Windows.
 
 Se probaron las lecturas de ambos Logitech y DualSense USB con procesos de G HUB activos. Con un DualSense físico por Bluetooth se comprobó el paso de informe básico sin batería a informe completo con nivel 4/10 y lecturas pasivas posteriores del mismo nivel. Quedan pendientes las pruebas con Steam y juegos concretos, la precisión durante un ciclo de carga, pruebas prolongadas, el panel compacto, las notificaciones y el inicio opcional.
 
@@ -124,6 +134,7 @@ La prueba de la franja y del respaldo requiere una sesión de escritorio con el 
 
 ## Referencias de protocolos y calibración
 
+- Formatos de consulta de batería documentados en HeadsetControl para [Kingston](https://github.com/Sapd/HeadsetControl/blob/master/lib/devices/hyperx_cloud_2_wireless_kingston.hpp) y [HP](https://github.com/Sapd/HeadsetControl/blob/master/lib/devices/hyperx_cloud_2_wireless.hpp). [Colección HID en Windows y posibles problemas de comunicación con Kingston](https://github.com/Sapd/HeadsetControl/issues/565).
 - [Solaar, HID++](https://github.com/pwr-Solaar/Solaar/blob/master/lib/logitech_receiver/hidpp20.py)
 - [HID++ 1004 y 1F20 en Linux](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-logitech-hidpp.c)
 - [HeadsetControl, G PRO](https://github.com/Sapd/HeadsetControl/blob/master/lib/devices/logitech_gpro.hpp)

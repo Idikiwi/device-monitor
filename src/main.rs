@@ -4,6 +4,7 @@ mod ui;
 use reading::{DEVICES, Snapshot};
 mod ghub;
 mod hid;
+mod hyperx;
 mod logitech;
 mod pad;
 mod win;
@@ -13,21 +14,21 @@ use std::{
 };
 use win::{Device, Kind};
 
-fn scan(trace: bool, only: Option<Kind>, enhanced: bool) -> Result<Snapshot, String> {
+fn scan(trace: bool, include: impl Fn(Kind) -> bool, enhanced: bool) -> Result<Snapshot, String> {
     let mut results = Vec::with_capacity(DEVICES.len());
     let mut devices = Vec::with_capacity(DEVICES.len());
     let interfaces = hid::interfaces()?;
-    for result in hid::paths(&interfaces).filter_map(Device::inspect) {
+    for result in hid::paths(&interfaces).filter_map(|path| Device::inspect(path, &include)) {
         match result {
             Ok(d) => {
                 let c = d.caps;
-                if trace && only.is_none_or(|k| k == d.kind) {
+                if trace {
                     println!(
-                        "  {:?} {:04X}:{:04X} entrada={} salida={} feature={}",
-                        d.kind, c.page, c.usage, c.input, c.output, c.feature
+                        "  {:?} {:04X}:{:04X} uso={:04X}:{:04X} entrada={} salida={} feature={}",
+                        d.kind, d.ids.0, d.ids.1, c.page, c.usage, c.input, c.output, c.feature
                     );
                 }
-                if d.kind.supports(c) {
+                if d.supported() {
                     devices.push(d)
                 }
             }
@@ -36,7 +37,7 @@ fn scan(trace: bool, only: Option<Kind>, enhanced: bool) -> Result<Snapshot, Str
     }
     drop(interfaces);
     for (kind, _) in DEVICES {
-        if only.is_some_and(|k| k != kind) {
+        if !include(kind) {
             continue;
         }
         let reading = match Device::select(&devices, kind) {
@@ -51,6 +52,7 @@ fn scan(trace: bool, only: Option<Kind>, enhanced: bool) -> Result<Snapshot, Str
                 }
                 d.open().and_then(|ch| match kind {
                     Kind::Pad => pad::read(&ch, enhanced),
+                    Kind::HyperX => hyperx::read(&ch),
                     _ => logitech::read(&ch, kind, trace),
                 })
             }
@@ -94,12 +96,13 @@ fn main() -> Result<(), String> {
             }
             "--diagnostico" => trace = true,
             "--pasivo" => enhanced = false,
+            "--hyperx" => only = Some(Kind::HyperX),
             "--mouse" => only = Some(Kind::Receiver),
             "--audifonos" => only = Some(Kind::Headset),
             "--dualsense" => only = Some(Kind::Pad),
             "--help" => {
                 println!(
-                    "device-monitor [--diagnostico] [--pasivo] [--once | --watch | --watch=N] [--mouse | --audifonos | --dualsense]"
+                    "device-monitor [--diagnostico] [--pasivo] [--once | --watch | --watch=N] [--mouse | --audifonos | --hyperx | --dualsense]"
                 );
                 return Ok(());
             }
@@ -111,7 +114,7 @@ fn main() -> Result<(), String> {
         if watch {
             println!("\n+{} s · Ctrl+C para terminar", start.elapsed().as_secs())
         }
-        let result = scan(trace, only, enhanced).map(|rows| {
+        let result = scan(trace, |kind| only.is_none_or(|k| k == kind), enhanced).map(|rows| {
             for (kind, row) in rows {
                 match row {
                     Ok(r) => println!("{r}"),

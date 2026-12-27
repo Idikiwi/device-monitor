@@ -86,36 +86,30 @@ pub fn recreated(msg: u32) -> bool {
     msg != 0 && TASKBAR.get() == Some(&msg)
 }
 
-fn lines(view: &View) -> [String; 3] {
-    DEVICES.map(|(kind, label)| {
-        let reading = view
-            .rows
-            .iter()
-            .find(|(k, _)| k == &kind)
-            .and_then(|(_, r)| r.as_ref().ok());
-        let value = match reading {
-            Some(r) if r.state == "cargando" && r.percent.is_some() => format!("{} ⚡", r.value()),
-            Some(r) if r.percent.is_some() => r.value(),
-            Some(r) => r.state.into(),
-            None if view.busy && view.rows.is_empty() => "Consultando…".into(),
-            None => "Sin datos".into(),
-        };
-        format!("{label}   {value}")
-    })
+fn lines(view: &View) -> Vec<String> {
+    view.selection
+        .indices()
+        .map(|i| {
+            let label = DEVICES[i].1;
+            let reading = badge::reading(view, i);
+            let value = match reading {
+                Some(r) if r.state == "cargando" && r.percent.is_some() => {
+                    format!("{} ⚡", r.value())
+                }
+                Some(r) if r.percent.is_some() => r.value(),
+                Some(r) => r.state.into(),
+                None if view.busy && view.rows.is_empty() => "Consultando…".into(),
+                None => "Sin datos".into(),
+            };
+            format!("{label}   {value}")
+        })
+        .collect()
 }
-fn tooltip(v: &View, i: usize) -> String {
-    let rows = lines(v);
-    let mut result = rows[i].clone();
-    for (index, row) in rows.iter().enumerate() {
-        if index != i {
-            result.push('\n');
-            result.push_str(row);
-        }
-    }
-    result.push_str("\nDevice Monitor");
-    if !v.time.is_empty() {
-        result.push_str(" · ");
-        result.push_str(&v.time)
+fn tooltip(v: &View) -> String {
+    let mut result = lines(v).join("\n");
+    if !v.time.is_empty() && result.encode_utf16().count() + v.time.len() + 1 < 128 {
+        result.push('\n');
+        result.push_str(&v.time);
     }
     result
 }
@@ -125,7 +119,7 @@ fn publish(h: H) -> bool {
         return true;
     }
     let mut data = Notify::new(h);
-    let (tip, (mask, pixels)) = VIEW.with_borrow(|v| (tooltip(v, 0), badge::bitmap(v)));
+    let (tip, (mask, pixels)) = VIEW.with_borrow(|v| (tooltip(v), badge::bitmap(v)));
     data.flags = TIP | SHOW_TIP | MESSAGE | ICON;
     data.message = CALLBACK;
     data.set_tip(&tip);
@@ -204,6 +198,7 @@ fn make_menu(visible: bool) -> H {
             2,
             wide("Actualizar ahora").as_ptr(),
         );
+        super::devices::append(menu);
         strip::append_screens(menu);
 
         AppendMenuW(menu, 0x800, 0, null());
@@ -227,6 +222,7 @@ pub(super) fn context(h: H, mut point: Point) {
         DestroyMenu(menu);
         PostMessageW(h, 0, 0, 0);
         match selected {
+            40..=43 => super::devices::command(h, selected),
             31 | 32 => strip::select_screen(selected == 32),
             33 => strip::toggle_above(),
             34 => strip::toggle_transparency(),
@@ -277,6 +273,7 @@ mod tests {
         #[link(name = "user32")]
         unsafe extern "system" {
             fn SendMessageW(h: H, msg: u32, w: usize, l: isize) -> isize;
+            fn GetSubMenu(menu: H, pos: i32) -> H;
             fn GetMenuItemCount(menu: H) -> i32;
             fn GetMenuItemID(menu: H, pos: i32) -> u32;
             fn DestroyWindow(h: H) -> i32;
@@ -311,9 +308,15 @@ mod tests {
             let menu = make_menu(false);
             assert!(!menu.is_null());
             let count = GetMenuItemCount(menu);
-            let ids = [4, 5, 7, 8, 9, 10, 12].map(|pos| GetMenuItemID(menu, pos));
+            let sub = GetSubMenu(menu, 7);
+            assert_eq!(GetMenuItemCount(sub), 4);
+            assert_eq!(
+                [0, 1, 2, 3].map(|i| GetMenuItemID(sub, i)),
+                [40, 41, 42, 43]
+            );
+            let ids = [5, 6, 9, 10, 11, 12, 14].map(|pos| GetMenuItemID(menu, pos));
             DestroyMenu(menu);
-            assert_eq!(count, 13);
+            assert_eq!(count, 15);
             assert_eq!(ids, [1, 2, 31, 32, 33, 34, 3]);
             SendMessageW(h, CALLBACK, 0, 0x10400);
             assert_ne!(IsWindowVisible(h), 0);
@@ -354,11 +357,14 @@ mod tests {
                 detail: String::new(),
             }),
         ));
-        let text = tooltip(&v, 2);
+        let text = tooltip(&v);
         assert!(text.contains("≈45% ⚡"));
-        assert_eq!(text.matches("Sin datos").count(), 2);
+        assert_eq!(text.matches("Sin datos").count(), 3);
+        v.selection = v.selection.toggle(2).unwrap();
+        assert!(!tooltip(&v).contains("DualSense"));
+        assert!(tooltip(&v).contains("HyperX"));
         assert!(text.encode_utf16().count() < 128);
         v.rows.clear();
-        assert!(!tooltip(&v, 2).contains('%'));
+        assert!(!tooltip(&v).contains('%'));
     }
 }

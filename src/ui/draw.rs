@@ -1,4 +1,4 @@
-use super::{HEIGHT, INTERVALS, View, WIDTH, api::*};
+use super::{INTERVALS, View, WIDTH, api::*};
 use super::{badge, geometry};
 use crate::reading::DEVICES;
 use crate::win::Kind;
@@ -14,6 +14,7 @@ fn unavailable_text(kind: Kind, error: Option<&str>, details: bool) -> &str {
 }
 
 pub const BG: u32 = 0x101218;
+const TINT: [u32; DEVICES.len()] = [0x153630, 0x252e48, 0x332945, 0x412d26];
 const CARD: u32 = 0x1a1e27;
 const TEXT: u32 = 0xf3f6fc;
 const DIM: u32 = 0xa5afc2;
@@ -105,13 +106,13 @@ impl Canvas {
     fn icon(&self, index: usize, y: i32, c: u32) {
         let x = 45;
         let stroke = |p: &[(i32, i32)]| self.line(x, y, p, c);
-        match index {
-            0 => {
+        match DEVICES[index].0 {
+            Kind::Receiver => {
                 self.rect([x + 8, y + 2, 22, 34], 11, c);
                 self.rect([x + 10, y + 4, 18, 30], 9, 0x153630);
                 self.rect([x + 18, y + 8, 2, 7], 1, c);
             }
-            1 => {
+            Kind::Headset | Kind::HyperX => {
                 stroke(&[
                     (5, 22),
                     (5, 16),
@@ -127,10 +128,10 @@ impl Canvas {
                 ]);
                 for dx in [4, 25] {
                     self.rect([x + dx, y + 18, 9, 15], 4, c);
-                    self.rect([x + dx + 2, y + 20, 5, 11], 2, 0x252e48);
+                    self.rect([x + dx + 2, y + 20, 5, 11], 2, TINT[index]);
                 }
             }
-            _ => {
+            Kind::Pad => {
                 stroke(&[
                     (12, 10),
                     (7, 10),
@@ -199,24 +200,28 @@ impl Canvas {
         }
     }
     fn strip(&self, v: &View, x: i32, y: i32, background: u32) {
-        self.rect([x, y, geometry::WIDTH, geometry::HEIGHT], 0, background);
-        for (i, c) in badge::COLORS.iter().enumerate() {
-            let slot = x + i as i32 * 78;
+        self.rect([x, y, v.selection.width(), geometry::HEIGHT], 0, background);
+        for (position, i) in v.selection.indices().enumerate() {
+            let slot = x + position as i32 * geometry::SLOT;
             let data = badge::reading(v, i);
-            let color = if data.is_none() { DIM } else { *c };
-            if i > 0 {
+            let color = if data.is_none() && !matches!(DEVICES[i].0, Kind::Headset | Kind::HyperX) {
+                DIM
+            } else {
+                badge::COLORS[i]
+            };
+            if position > 0 {
                 self.rect([slot, y + 9, 1, 18], 0, 0x3e4450);
             }
             let ix = slot + 6;
             let iy = y + 8;
             let path = |points: &[(i32, i32)]| self.line(ix, iy, points, color);
-            match i {
-                0 => {
+            match DEVICES[i].0 {
+                Kind::Receiver => {
                     self.rect([ix + 4, iy, 13, 20], 7, color);
                     self.rect([ix + 6, iy + 2, 9, 16], 5, background);
                     self.rect([ix + 9, iy + 4, 3, 5], 1, color);
                 }
-                1 => {
+                Kind::Headset | Kind::HyperX => {
                     path(&[
                         (2, 13),
                         (2, 9),
@@ -232,7 +237,7 @@ impl Canvas {
                         self.rect([ix + dx, iy + 10, 6, 9], 2, color);
                     }
                 }
-                _ => {
+                Kind::Pad => {
                     path(&[
                         (5, 5),
                         (2, 7),
@@ -288,12 +293,20 @@ impl Canvas {
         }
     }
     fn tray_preview(&self, v: &View) {
-        self.text([22, 365, 310, 32], "Barra de tareas", 17, true, TEXT, false);
-        self.text([276, 366, 182, 32], "Vista previa", 14, false, DIM, true);
-        self.rect([20, 402, 440, 48], 12, 0x161a22);
-        self.strip(v, (WIDTH - geometry::WIDTH) / 2, 408, 0x161a22);
+        let y = v.selection.height() - 150;
         self.text(
-            [22, 460, 228, 32],
+            [22, y + 11, 310, 32],
+            "Barra de tareas",
+            17,
+            true,
+            TEXT,
+            false,
+        );
+        self.text([276, y + 12, 182, 32], "Vista previa", 14, false, DIM, true);
+        self.rect([20, y + 48, 440, 48], 12, 0x161a22);
+        self.strip(v, (WIDTH - v.selection.width()) / 2, y + 54, 0x161a22);
+        self.text(
+            [22, y + 106, 228, 32],
             "≈  Porcentaje estimado",
             14,
             false,
@@ -305,25 +318,31 @@ impl Canvas {
             if v.top { "Siempre visible  ·  " } else { "" },
             INTERVALS[v.interval]
         );
-        self.text([244, 460, 214, 32], &footer, 14, false, DIM, true);
+        self.text([244, y + 106, 214, 32], &footer, 14, false, DIM, true);
     }
     fn dashboard(&self, v: &View) {
-        self.rect([0, 0, WIDTH, HEIGHT], 0, BG);
+        self.rect([0, 0, WIDTH, v.selection.height()], 0, BG);
         self.text([21, 10, 330, 40], "Baterías", 28, true, TEXT, false);
-        let count = v.rows.iter().filter(|(_, r)| r.is_ok()).count();
+        let total = v.selection.count();
+        let count = v
+            .selection
+            .indices()
+            .filter(|&i| badge::reading(v, i).is_some_and(|r| r.percent.is_some()))
+            .count();
         let summary = if v.busy {
             "Consultando dispositivos…".into()
         } else {
-            format!("{count} de 3 con lectura  ·  {}", v.time)
+            format!("{count} de {total} con lectura  ·  {}", v.time)
         };
         self.rect([23, 59, 7, 7], 4, if count > 0 { 0x64deb4 } else { DIM });
         self.text([38, 49, 314, 26], &summary, 14, false, DIM, false);
         self.buttons(v);
-        self.rect([20, 84, 440, 270], 18, 0x2a303b);
-        self.rect([21, 85, 438, 268], 17, CARD);
-        for (i, (kind, title)) in DEVICES.iter().enumerate() {
-            let y = 84 + i as i32 * 90;
-            if i != 0 {
+        self.rect([20, 84, 440, 90 * total], 18, 0x2a303b);
+        self.rect([21, 85, 438, 90 * total - 2], 17, CARD);
+        for (position, i) in v.selection.indices().enumerate() {
+            let (kind, title) = &DEVICES[i];
+            let y = 84 + position as i32 * 90;
+            if position != 0 {
                 self.rect([36, y, 408, 1], 0, 0x303641)
             }
             let row = v.rows.iter().find(|(k, _)| k == kind).map(|(_, r)| r);
@@ -334,7 +353,7 @@ impl Canvas {
                 Some(d) if d.percent.is_some_and(|n| n <= 20) && d.state != "cargando" => 0xff878c,
                 _ => accent,
             };
-            let tint = [0x153630, 0x252e48, 0x332945][i];
+            let tint = TINT[i];
             self.rect([36, y + 17, 56, 56], 16, tint);
             self.icon(i, y + 26, accent);
             let name = data.map_or(*title, |d| &d.name);
@@ -397,16 +416,18 @@ fn bar(p: u8) -> i32 {
 }
 
 pub fn render(dst: H, r: Rect, v: &View) {
-    surface(dst, r, WIDTH, HEIGHT, |canvas| canvas.dashboard(v));
+    surface(dst, r, WIDTH, v.selection.height(), |canvas| {
+        canvas.dashboard(v)
+    });
 }
 pub fn render_strip(dst: H, r: Rect, v: &View, background: u32) -> bool {
-    surface(dst, r, geometry::WIDTH, geometry::HEIGHT, |canvas| {
+    surface(dst, r, v.selection.width(), geometry::HEIGHT, |canvas| {
         canvas.strip(v, 0, 0, background)
     })
 }
 // Keep extra detail for the tiny strip and high-DPI dashboards.
 fn surface_scale(width: i32, height: i32, w: i32, h: i32) -> i32 {
-    if width == WIDTH && height == HEIGHT && w <= WIDTH * 3 / 2 && h <= HEIGHT * 3 / 2 {
+    if width == WIDTH && w <= WIDTH * 3 / 2 && h <= height * 3 / 2 {
         2
     } else {
         3
@@ -454,6 +475,7 @@ fn surface(dst: H, r: Rect, width: i32, height: i32, paint: impl FnOnce(Canvas))
 }
 #[cfg(test)]
 mod tests {
+    const HEIGHT: i32 = 594;
     use super::*;
     #[test]
     fn headset_status_keeps_the_diagnostic() {
@@ -496,7 +518,7 @@ mod tests {
             fn GdiFlush() -> i32;
         }
         let mut time = [0; 8];
-        let rows = crate::scan(false, None, false).unwrap();
+        let rows = crate::scan(false, |_| true, false).unwrap();
         unsafe { GetLocalTime(&mut time) }
         let mut v = View {
             rows,
@@ -551,7 +573,8 @@ mod tests {
                     (44, 129, 0x153630),
                     (44, 219, 0x252e48),
                     (44, 309, 0x332945),
-                    (44, 420, 0x161a22),
+                    (44, 399, TINT[3]),
+                    (44, 510, 0x161a22),
                 ] {
                     // A positive DIB height stores rows from bottom to top.
                     let i = 54 + (((HEIGHT - 1 - y) * WIDTH + x) * 4) as usize;
@@ -578,7 +601,10 @@ mod tests {
         assert_eq!(surface_scale(WIDTH, HEIGHT, WIDTH, HEIGHT), 2);
         assert_eq!(surface_scale(WIDTH, HEIGHT, 720, 756), 2);
         assert_eq!(surface_scale(WIDTH, HEIGHT, 960, 1008), 3);
-        assert_eq!(surface_scale(geometry::WIDTH, geometry::HEIGHT, 234, 36), 3);
+        assert_eq!(
+            surface_scale(geometry::SLOT * 3, geometry::HEIGHT, 234, 36),
+            3
+        );
     }
     #[test]
     fn lengths() {

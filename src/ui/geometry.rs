@@ -102,7 +102,7 @@ impl Drop for Apartment {
     }
 }
 
-pub const WIDTH: i32 = 234;
+pub const SLOT: i32 = 78;
 pub const HEIGHT: i32 = 36;
 #[derive(Clone, Copy, Debug)]
 pub struct Placement {
@@ -112,11 +112,11 @@ pub struct Placement {
 }
 // Alternative position independent of UI Automation. Keep the strip clear
 // of the taskbar and its clock, including on monitors with negative origins.
-fn above_area(bounds: Rect, dpi: u32) -> Option<Rect> {
+fn above_area(bounds: Rect, dpi: u32, width: i32) -> Option<Rect> {
     let px = |v: i32| (v * dpi.clamp(96, 768) as i32 + 48) / 96;
     let right = bounds.right - px(12);
     let bottom = bounds.top - px(6);
-    let left = right - px(WIDTH);
+    let left = right - px(width);
     (left >= bounds.left && bounds.bottom > bounds.top).then_some(Rect {
         left,
         right,
@@ -139,18 +139,18 @@ fn taskbar(secondary: bool) -> Option<(H, Rect)> {
         Some((bar, bounds))
     }
 }
-pub fn above(secondary: bool) -> Option<Placement> {
+pub fn above(secondary: bool, width: i32) -> Option<Placement> {
     let (bar, bounds) = taskbar(secondary)?;
-    let area = above_area(bounds, unsafe { GetDpiForWindow(bar) })?;
+    let area = above_area(bounds, unsafe { GetDpiForWindow(bar) }, width)?;
     Some(Placement {
         bar: bar as usize,
         bounds,
         area,
     })
 }
-fn choose(bar: Rect, end: i32, buttons: &[Rect], dpi: u32) -> Option<Rect> {
+fn choose(bar: Rect, end: i32, buttons: &[Rect], dpi: u32, width: i32) -> Option<Rect> {
     let px = |n: i32| (n * dpi.clamp(96, 768) as i32 + 48) / 96;
-    let w = px(WIDTH);
+    let w = px(width);
     let h = px(HEIGHT);
     let gap = px(4);
     if bar.bottom - bar.top < h || end <= bar.left || end > bar.right {
@@ -188,7 +188,7 @@ fn choose(bar: Rect, end: i32, buttons: &[Rect], dpi: u32) -> Option<Rect> {
         bottom: y + h,
     })
 }
-pub fn locate(com: &Apartment, secondary: bool) -> Option<Placement> {
+pub fn locate(com: &Apartment, secondary: bool, width: i32) -> Option<Placement> {
     let (bar, bounds) = taskbar(secondary)?;
     unsafe {
         let tray = FindWindowExW(bar, null_mut(), wide("TrayNotifyWnd").as_ptr(), null());
@@ -203,7 +203,7 @@ pub fn locate(com: &Apartment, secondary: bool) -> Option<Placement> {
             return None;
         };
         let buttons = com.rectangles(bar)?;
-        let area = choose(bounds, end, &buttons, GetDpiForWindow(bar))?;
+        let area = choose(bounds, end, &buttons, GetDpiForWindow(bar), width)?;
         Some(Placement {
             bar: bar as usize,
             bounds,
@@ -213,6 +213,7 @@ pub fn locate(com: &Apartment, secondary: bool) -> Option<Placement> {
 }
 #[cfg(test)]
 mod tests {
+    const WIDTH: i32 = 3 * SLOT;
     use super::*;
     fn range(left: i32, right: i32) -> Rect {
         Rect {
@@ -226,12 +227,12 @@ mod tests {
     fn above_either_screen() {
         for x in [-1920, 0, 1920] {
             let bounds = range(x, x + 1920);
-            let r = above_area(bounds, 96).unwrap();
+            let r = above_area(bounds, 96, WIDTH).unwrap();
             assert_eq!(r.bottom, bounds.top - 6);
             assert_eq!(r.right, bounds.right - 12);
             assert_eq!(r.right - r.left, WIDTH);
         }
-        assert!(above_area(range(0, 120), 96).is_none());
+        assert!(above_area(range(0, 120), 96, WIDTH).is_none());
     }
     #[test]
     fn secondary_clock() {
@@ -243,6 +244,7 @@ mod tests {
                 bar.right,
                 &[bar, at(584, 1337), at(1814, 1884), at(1888, 1900)],
                 96,
+                WIDTH,
             )
             .unwrap();
             assert_eq!(r.right, offset + 1810);
@@ -252,7 +254,14 @@ mod tests {
     #[test]
     fn adjacent_to_tray() {
         let b = range(0, 1920);
-        let area = choose(b, 1602, &[b, range(584, 1337), range(1602, 1920)], 96).unwrap();
+        let area = choose(
+            b,
+            1602,
+            &[b, range(584, 1337), range(1602, 1920)],
+            96,
+            WIDTH,
+        )
+        .unwrap();
         assert_eq!(area.right, 1598);
         assert!(area.left > 1337);
         assert_eq!(area.bottom, 1074);
@@ -261,14 +270,21 @@ mod tests {
     fn avoid_collisions() {
         let b = range(0, 1920);
         assert!(
-            choose(b, 1602, &[b, range(584, 1500), range(0, 150)], 96)
+            choose(b, 1602, &[b, range(584, 1500), range(0, 150)], 96, WIDTH)
                 .unwrap()
                 .right
                 < 584
         );
-        assert!(choose(b, 1602, &[range(0, 1500)], 96).is_none());
-        assert!(choose(b, 1602, &[b], 96).is_none());
-        let r = choose(Rect { bottom: 1104, ..b }, 1602, &[range(0, 1000)], 144).unwrap();
+        assert!(choose(b, 1602, &[range(0, 1500)], 96, WIDTH).is_none());
+        assert!(choose(b, 1602, &[b], 96, WIDTH).is_none());
+        let r = choose(
+            Rect { bottom: 1104, ..b },
+            1602,
+            &[range(0, 1000)],
+            144,
+            WIDTH,
+        )
+        .unwrap();
         assert_eq!(r.right - r.left, 351);
     }
 }

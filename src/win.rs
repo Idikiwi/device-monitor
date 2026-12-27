@@ -67,40 +67,45 @@ pub enum Kind {
     Receiver,
     Headset,
     Pad,
+    HyperX,
 }
 impl Kind {
-    fn ids(self) -> (u16, u16) {
+    fn ids(self) -> &'static [(u16, u16)] {
         match self {
-            Self::Receiver => (0x046d, 0xc54d),
-            Self::Headset => (0x046d, 0x0aba),
-            Self::Pad => (0x054c, 0x0ce6),
+            Self::Receiver => &[(0x046d, 0xc54d)],
+            Self::Headset => &[(0x046d, 0x0aba)],
+            Self::Pad => &[(0x054c, 0x0ce6)],
+            Self::HyperX => crate::hyperx::IDS,
         }
     }
     fn candidate(path: &str) -> Option<Self> {
         let path = path.to_ascii_uppercase();
         let info = path.strip_prefix(r"\\?\HID#")?.split('#').next()?;
-        [Self::Receiver, Self::Headset, Self::Pad]
+        crate::reading::DEVICES
             .into_iter()
+            .map(|(kind, _)| kind)
             .find(|kind| {
-                let (v, p) = kind.ids();
-                let mut tokens = info.split('&');
-                let vid = format!("VID_{v:04X}");
-                let pid = format!("PID_{p:04X}");
-                let bt = format!("VID&0002{v:04X}&PID&{p:04X}");
-                (tokens.next() == Some(&vid) && tokens.next() == Some(&pid))
-                    || (*kind == Self::Pad
-                        && info.split_once("_VID&").is_some_and(|(_, suffix)| {
-                            format!("VID&{suffix}")
-                                .replace("_PID&", "&PID&")
-                                .split(['&', '_'])
-                                .take(4)
-                                .eq(bt.split('&'))
-                        }))
+                kind.ids().iter().any(|&(v, p)| {
+                    let mut tokens = info.split('&');
+                    let vid = format!("VID_{v:04X}");
+                    let pid = format!("PID_{p:04X}");
+                    let bt = format!("VID&0002{v:04X}&PID&{p:04X}");
+                    (tokens.next() == Some(&vid) && tokens.next() == Some(&pid))
+                        || (*kind == Self::Pad
+                            && info.split_once("_VID&").is_some_and(|(_, suffix)| {
+                                format!("VID&{suffix}")
+                                    .replace("_PID&", "&PID&")
+                                    .split(['&', '_'])
+                                    .take(4)
+                                    .eq(bt.split('&'))
+                            }))
+                })
             })
     }
 }
 pub struct Device {
     path: String,
+    pub ids: (u16, u16),
     pub kind: Kind,
     pub caps: Caps,
 }
@@ -126,8 +131,8 @@ impl Device {
         })
     }
 
-    pub fn inspect(path: String) -> Option<Result<Self, String>> {
-        let kind = Kind::candidate(&path)?;
+    pub fn inspect(path: String, include: &impl Fn(Kind) -> bool) -> Option<Result<Self, String>> {
+        let kind = Kind::candidate(&path).filter(|k| include(*k))?;
         Some((|| {
             let file = OpenOptions::new()
                 .access_mode(0)
@@ -135,10 +140,15 @@ impl Device {
                 .open(&path)
                 .map_err(|e| format!("{kind:?}: {e}"))?;
             let (v, p, caps) = describe(&file)?;
-            if (v, p) != kind.ids() {
+            if !kind.ids().contains(&(v, p)) {
                 return Err("Identidad HID inconsistente".into());
             }
-            Ok(Self { path, kind, caps })
+            Ok(Self {
+                path,
+                kind,
+                caps,
+                ids: (v, p),
+            })
         })())
     }
 }
@@ -183,10 +193,11 @@ unsafe extern "system" {
     fn GetOverlappedResult(file: RawHandle, op: *mut Overlapped, n: *mut u32, wait: i32) -> i32;
 }
 impl Kind {
-    pub fn supports(self, c: Caps) -> bool {
+    fn supports(self, c: Caps, ids: (u16, u16)) -> bool {
         match self {
             Self::Receiver => (c.page, c.usage, c.input, c.output) == (0xff00, 2, 20, 20),
             Self::Headset => (c.page, c.usage, c.input, c.output) == (0xff43, 0x202, 20, 20),
+            Self::HyperX => crate::hyperx::Protocol::identify(ids, c).is_some(),
             Self::Pad => c.page == 1 && c.usage == 5 && matches!(c.input, 64 | 78),
         }
     }
@@ -195,6 +206,7 @@ pub struct Channel {
     file: File,
     kind: Kind,
     input: usize,
+    hyperx: Option<(crate::hyperx::Protocol, u16)>,
     feature: u16,
 }
 
@@ -213,8 +225,11 @@ fn dualsense_feature_size(kind: Kind, input: usize, feature: u16) -> Option<usiz
     }
 }
 impl Device {
+    pub fn supported(&self) -> bool {
+        self.kind.supports(self.caps, self.ids)
+    }
     pub fn open(&self) -> Result<Channel, String> {
-        if !self.kind.supports(self.caps) {
+        if !self.supported() {
             return Err("Interfaz no autorizada".into());
         }
         let file = OpenOptions::new()
@@ -225,7 +240,11 @@ impl Device {
             .open(&self.path)
             .map_err(|e| e.to_string())?;
         let (v, p, c) = describe(&file)?;
-        if (v, p) != self.kind.ids() || !self.kind.supports(c) || c.input != self.caps.input {
+        if (v, p) != self.ids
+            || !self.kind.supports(c, self.ids)
+            || c.input != self.caps.input
+            || c.output != self.caps.output
+        {
             return Err("El dispositivo cambió".into());
         }
         Ok(Channel {
@@ -233,6 +252,7 @@ impl Device {
             kind: self.kind,
             input: c.input as usize,
             feature: c.feature,
+            hyperx: crate::hyperx::Protocol::identify(self.ids, c).map(|p| (p, c.output)),
         })
     }
 }
@@ -257,8 +277,20 @@ impl Channel {
         }
         Ok(bytes)
     }
+    pub fn query_cloud_ii(&self) -> Result<crate::hyperx::Protocol, String> {
+        let (protocol, size) = self
+            .hyperx
+            .filter(|_| self.kind == Kind::HyperX)
+            .ok_or("Consulta bloqueada")?;
+        let mut packet = protocol.battery_request(size)?;
+        if self.transfer(&mut packet, Transfer::Write, Duration::from_millis(500))? != packet.len()
+        {
+            return Err("Consulta incompleta".into());
+        }
+        Ok(protocol)
+    }
     pub fn send(&self, mut request: [u8; 20]) -> Result<(), String> {
-        if self.kind == Kind::Pad || request[0] != 0x11 {
+        if !matches!(self.kind, Kind::Receiver | Kind::Headset) || request[0] != 0x11 {
             return Err("Consulta bloqueada".into());
         }
         if self.transfer(&mut request, Transfer::Write, Duration::from_millis(500))? != 20 {
@@ -331,6 +363,7 @@ mod tests {
     fn candidate(kind: Kind, input: u16) -> Device {
         Device {
             path: String::new(),
+            ids: kind.ids()[0],
             kind,
             caps: Caps {
                 input,
@@ -376,7 +409,7 @@ mod tests {
             let devices: Vec<_> = lengths.iter().map(|&n| candidate(Kind::Pad, n)).collect();
             assert!(Device::select(&devices, Kind::Pad).is_err());
         }
-        for kind in [Kind::Receiver, Kind::Headset] {
+        for kind in [Kind::Receiver, Kind::Headset, Kind::HyperX] {
             assert!(Device::select(&[candidate(kind, 20), candidate(kind, 20)], kind).is_err());
         }
     }
@@ -395,6 +428,13 @@ mod tests {
     }
     #[test]
     fn identities() {
+        for (vid, pid) in Kind::HyperX.ids() {
+            assert_eq!(
+                Kind::candidate(&format!(r"\\?\hid#vid_{vid:04x}&pid_{pid:04x}&mi_03#abc")),
+                Some(Kind::HyperX)
+            );
+        }
+        assert_eq!(Kind::candidate(r"\\?\hid#vid_03f0&pid_0995#abc"), None);
         assert_eq!(
             Kind::candidate(r"\\?\hid#vid_046d&pid_c54d&mi_02#abc"),
             Some(Kind::Receiver)
@@ -425,19 +465,25 @@ mod tests {
             output: 20,
             ..Default::default()
         };
-        assert!(Kind::Headset.supports(hid));
-        assert!(!Kind::Receiver.supports(hid));
-        assert!(!Kind::Headset.supports(Caps { usage: 1, ..hid }));
-        assert!(!Kind::Receiver.supports(Caps {
-            page: 1,
-            usage: 2,
-            ..hid
-        }));
-        assert!(Kind::Pad.supports(Caps {
-            page: 1,
-            usage: 5,
-            input: 78,
-            ..hid
-        }));
+        assert!(Kind::Headset.supports(hid, (0, 0)));
+        assert!(!Kind::Receiver.supports(hid, (0, 0)));
+        assert!(!Kind::Headset.supports(Caps { usage: 1, ..hid }, (0, 0)));
+        assert!(!Kind::Receiver.supports(
+            Caps {
+                page: 1,
+                usage: 2,
+                ..hid
+            },
+            (0, 0)
+        ));
+        assert!(Kind::Pad.supports(
+            Caps {
+                page: 1,
+                usage: 5,
+                input: 78,
+                ..hid
+            },
+            (0, 0)
+        ));
     }
 }

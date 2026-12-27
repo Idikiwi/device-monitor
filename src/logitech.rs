@@ -236,7 +236,7 @@ pub fn read(ch: &Channel, kind: Kind, trace: bool) -> Result<Reading, String> {
             trace,
         }
         .headset(),
-        Kind::Pad => Err("No es Logitech".into()),
+        Kind::Pad | Kind::HyperX => Err("No es Logitech".into()),
     }
 }
 #[cfg(test)]

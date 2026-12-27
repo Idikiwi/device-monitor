@@ -1,5 +1,6 @@
 mod api;
 mod badge;
+mod devices;
 mod draw;
 mod geometry;
 mod strip;
@@ -15,13 +16,16 @@ use std::{
 };
 
 const WIDTH: i32 = 480;
-const HEIGHT: i32 = 504;
+fn height() -> i32 {
+    VIEW.with_borrow(|v| v.selection.height())
+}
 const APP_ICON: usize = 101;
 const STYLE: u32 = 0x00ca0000; // caption, minimize, system menu
 const READY: u32 = 0x8001;
 const INTERVALS: [u32; 4] = [15, 30, 60, 120];
 #[derive(Default)]
 struct View {
+    selection: devices::Selection,
     rows: Snapshot,
     error: Option<String>,
     time: String,
@@ -41,7 +45,7 @@ fn hit(x: i32, y: i32) -> u8 {
     match (x, y) {
         (370..410, 24..64) => 1,
         (420..460, 24..64) => 2,
-        (20..460, 84..354) => 6,
+        (20..460, 84..) if y < height() - 150 => 6,
         _ => 0,
     }
 }
@@ -53,11 +57,13 @@ fn refresh(hwnd: H) {
     let (tx, rx) = mpsc::channel();
     INBOX.with_borrow_mut(|slot| *slot = Some(rx));
     let id = hwnd as usize;
-    let enhanced = VIEW.with_borrow(|v| !v.passive_bt);
+    let (enhanced, selection) = VIEW.with_borrow(|v| (!v.passive_bt, v.selection));
     // Only the UI thread touches window state. Post a signal, never a data pointer.
     let worker = thread::Builder::new().name("HID".into()).spawn(move || {
-        let result = std::panic::catch_unwind(|| crate::scan(false, None, enhanced))
-            .unwrap_or_else(|_| Err("Error del lector".into()));
+        let result = std::panic::catch_unwind(|| {
+            crate::scan(false, |kind| selection.includes(kind), enhanced)
+        })
+        .unwrap_or_else(|_| Err("Error del lector".into()));
         if tx.send(result).is_ok() {
             unsafe {
                 PostMessageW(id as H, READY, 0, 0);
@@ -85,20 +91,27 @@ fn complete(hwnd: H) {
     let Some(reply) = result else { return };
     let mut time = [0; 8];
     unsafe { GetLocalTime(&mut time) }
-    VIEW.with_borrow_mut(|v| {
+    let missing = VIEW.with_borrow_mut(|v| {
         v.busy = false;
         v.time = format!("{:02}:{:02}:{:02}", time[4], time[5], time[6]);
         match reply {
-            Ok(rows) => {
+            Ok(mut rows) => {
+                rows.retain(|(kind, _)| v.selection.includes(*kind));
                 v.rows = rows;
-                v.error = None
+                v.error = None;
+                v.rows.len() < v.selection.count() as usize
             }
             Err(e) => {
                 v.rows.clear();
-                v.error = Some(e)
+                v.error = Some(e);
+                false
             }
         }
     });
+    // A device may have been enabled while a scan was in flight.
+    if missing {
+        refresh(hwnd);
+    }
     tray::sync(hwnd);
     unsafe {
         InvalidateRect(hwnd, null(), 0);
@@ -158,17 +171,19 @@ fn settings(h: H) {
             wide("Al desmarcar, apaga y enciende el mando").as_ptr(),
         );
         AppendMenuW(menu, 3, 0, wide("Se reactiva al reiniciar la app").as_ptr());
+        devices::append(menu);
         strip::append_screens(menu);
         let mut r = Rect::default();
         GetClientRect(h, &mut r);
         let mut p = Point {
             x: r.right * 460 / WIDTH,
-            y: r.bottom * 70 / HEIGHT,
+            y: r.bottom * 70 / height(),
         };
         ClientToScreen(h, &mut p);
         let selected = TrackPopupMenu(menu, 0x102, p.x, p.y, 0, h, null());
         DestroyMenu(menu);
         match selected {
+            40..=43 => devices::command(h, selected),
             31 | 32 => strip::select_screen(selected == 32),
             33 => strip::toggle_above(),
             34 => strip::toggle_transparency(),
@@ -198,7 +213,7 @@ fn size(dpi: u32) -> (i32, i32) {
     let scale = |x| (x * dpi as i32 + 48) / 96;
     let mut r = Rect {
         right: scale(WIDTH),
-        bottom: scale(HEIGHT),
+        bottom: scale(height()),
         ..Rect::default()
     };
     unsafe {
@@ -216,7 +231,7 @@ fn button(h: H, l: isize) -> u8 {
     }
     hit(
         (l as i16 as i32) * WIDTH / r.right,
-        ((l >> 16) as i16 as i32) * HEIGHT / r.bottom,
+        ((l >> 16) as i16 as i32) * height() / r.bottom,
     )
 }
 
@@ -353,7 +368,7 @@ fn create_window() -> Result<H, String> {
     unsafe {
         SetProcessDpiAwarenessContext(-4);
         let title = wide("Device Monitor");
-        let class = wide("DeviceMonitorRust069");
+        let class = wide("DeviceMonitorRust070");
         tray::register();
         let instance = GetModuleHandleW(null());
         let wc = Class {
@@ -404,6 +419,8 @@ fn create_window() -> Result<H, String> {
 }
 
 pub fn run() -> Result<(), String> {
+    let selection = devices::Selection::load();
+    VIEW.with_borrow_mut(|v| v.selection = selection);
     let h = create_window()?;
     // SAFETY: the HWND and queue belong to this thread.
     unsafe {
@@ -448,7 +465,8 @@ mod tests {
         assert_eq!(hit(440, 44), 2);
         assert_eq!(hit(415, 44), 0);
         assert_eq!(hit(400, 90), 6);
-        assert_eq!(hit(100, 420), 0);
+        assert_eq!(hit(100, 420), 6);
+        assert_eq!(hit(100, 450), 0);
     }
     #[test]
     fn abi() {

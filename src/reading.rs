@@ -30,9 +30,10 @@ impl std::fmt::Display for Reading {
         )
     }
 }
-pub const DEVICES: [(Kind, &str); 3] = [
+pub const DEVICES: [(Kind, &str); 4] = [
     (Kind::Receiver, "Mouse LIGHTSPEED"),
     (Kind::Headset, "PRO X Wireless"),
     (Kind::Pad, "DualSense"),
+    (Kind::HyperX, "HyperX Cloud II Wireless"),
 ];
 pub type Snapshot = Vec<(Kind, Result<Reading, String>)>;

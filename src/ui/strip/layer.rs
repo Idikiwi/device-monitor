@@ -50,7 +50,7 @@ impl Drop for Frame {
 
 impl Frame {
     fn new(width: i32, height: i32) -> Option<Self> {
-        if !(1..=geometry::WIDTH * 8).contains(&width)
+        if !(1..=geometry::SLOT * crate::reading::DEVICES.len() as i32 * 8).contains(&width)
             || !(1..=geometry::HEIGHT * 8).contains(&height)
         {
             return None;
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn transparent_strip_preserves_ink_and_clicks() {
-        for (width, height) in [(234, 36), (293, 45), (351, 54), (468, 72)] {
+        for (width, height) in [(312, 36), (390, 45), (468, 54), (624, 72)] {
             let r = Rect {
                 right: width,
                 bottom: height,

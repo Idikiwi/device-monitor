@@ -229,7 +229,7 @@ pub fn layout() {
 pub fn start(owner: H) {
     OWNER.set(owner);
     unsafe {
-        let name = wide("DeviceMonitorStrip066");
+        let name = wide("DeviceMonitorStrip067");
         let instance = GetModuleHandleW(null());
         let class = Class {
             style: 3,

@@ -68,6 +68,8 @@ El monitor espera 30 segundos entre rondas. Cada ronda vuelve a detectar las int
 
 ## Interpretación
 
+Si el receptor de los PRO X Wireless devuelve el error HID++ 0x05, la ventana muestra «Batería no disponible» y una raya. Puede ocurrir cuando los audífonos están apagados o en suspensión. El código no identifica por sí solo la causa. Enciende los audífonos y pulsa F5 o espera la próxima actualización. Haz clic en la lista para ver el código técnico. La app solo vuelve a mostrar un porcentaje cuando obtiene una lectura válida.
+
 - Mouse con receptor 046D:C54D, posición 1. Consulta el nombre y busca la función HID++ 1004. Solo presenta un porcentaje directo si el dispositivo declara esa capacidad. También reconoce 1000 y 1001 como alternativas para otros firmwares.
 - PRO X Wireless 046D:0ABA. La función 1F20 devuelve voltaje y estado. Durante la descarga se estima el porcentaje con la curva instalada de G HUB para ese modelo. Se promedian los mAh consumidos a igual voltaje, se interpola entre voltajes y se calcula la fracción restante respecto del total de la curva. Puede haber diferencias por carga, consumo, antigüedad o filtrado de G HUB.
 - El monitor lee el número de compilación de C:\ProgramData\LGHUB\current.json para localizar depots\<compilación>\pro_headset\pro_x_wireless_headset_battery.xml. Solo lee estos archivos y no los redistribuye. Si el modelo falta, es incompatible o no cubre el voltaje, se identifica la curva alternativa de HeadsetControl para G PRO o se indica que no hay calibración.

@@ -2,6 +2,10 @@ use crate::reading::Reading;
 use crate::win::{Channel, Kind};
 use std::time::{Duration, Instant};
 
+// A receiver can report this vendor error when the headset sleeps, but
+// the code alone does not distinguish sleep from other internal failures.
+pub const LOGITECH_ERROR: &str = "HID++ error 0x05";
+
 struct Reader<'a> {
     ch: &'a Channel,
     address: u8,
@@ -25,7 +29,10 @@ fn reply(q: &[u8; 20], r: &[u8]) -> Result<Option<[u8; 16]>, String> {
         return Ok(None);
     }
     if r[2] == 0xff && r[3..5] == q[2..4] {
-        return Err(format!("HID++ error 0x{:02X}", r[5]));
+        return Err(match r[5] {
+            0x05 => LOGITECH_ERROR.into(),
+            code => format!("HID++ error 0x{code:02X}"),
+        });
     }
     if r[2..4] != q[2..4] {
         return Ok(None);
@@ -258,6 +265,18 @@ mod tests {
         assert!(unified(3, 101, 0).is_err());
         assert_eq!(unified(3, 0, 1).unwrap(), (Some(0), "reportado"));
         assert!(voltage(&[0; 16]).is_err());
+    }
+    #[test]
+    fn headset_error_then_valid_reading() {
+        let req = request(0xff, 6, 0, [0; 2]);
+        let mut response = [0; 20];
+        response[..6].copy_from_slice(&[0x11, 0xff, 0xff, 6, 0x0d, 0x05]);
+        assert_eq!(reply(&req, &response), Err(LOGITECH_ERROR.into()));
+        response[4] = 0x0e;
+        assert_eq!(reply(&req, &response), Ok(None));
+        let mut valid = req;
+        valid[4..7].copy_from_slice(&[0x0f, 0x79, 1]);
+        assert_eq!(voltage(&reply(&req, &valid).unwrap().unwrap()), Ok(3961));
     }
     #[test]
     fn headset_query() {

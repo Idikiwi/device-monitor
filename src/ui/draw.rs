@@ -1,6 +1,17 @@
 use super::{HEIGHT, INTERVALS, View, WIDTH, api::*};
 use super::{badge, geometry};
 use crate::reading::DEVICES;
+use crate::win::Kind;
+
+fn unavailable_text(kind: Kind, error: Option<&str>, details: bool) -> &str {
+    match error {
+        None => "Consultando…",
+        Some(message) if details => message,
+        Some("Interfaz compatible ausente") => "No detectado",
+        Some(crate::logitech::LOGITECH_ERROR) if kind == Kind::Headset => "Batería no disponible",
+        Some(message) => message,
+    }
+}
 
 pub const BG: u32 = 0x101218;
 const CARD: u32 = 0x1a1e27;
@@ -337,13 +348,7 @@ impl Canvas {
             } else {
                 let err = row.and_then(|r| r.as_ref().err()).or(v.error.as_ref());
                 (
-                    match err {
-                        Some(e) if !v.details && e == "Interfaz compatible ausente" => {
-                            "No detectado".into()
-                        }
-                        Some(e) => e.clone(),
-                        None => "Consultando…".into(),
-                    },
+                    unavailable_text(*kind, err.map(String::as_str), v.details).into(),
                     "—".into(),
                 )
             };
@@ -444,6 +449,30 @@ fn surface(dst: H, r: Rect, width: i32, height: i32, paint: impl FnOnce(Canvas))
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn headset_status_keeps_the_diagnostic() {
+        let error = Some("HID++ error 0x05");
+        assert_eq!(
+            unavailable_text(Kind::Headset, error, false),
+            "Batería no disponible"
+        );
+        assert_eq!(
+            unavailable_text(Kind::Headset, error, true),
+            "HID++ error 0x05"
+        );
+        assert_eq!(
+            unavailable_text(Kind::Receiver, error, false),
+            "HID++ error 0x05"
+        );
+        assert_eq!(
+            unavailable_text(Kind::Headset, Some("HID++ error 0x04"), false),
+            "HID++ error 0x04"
+        );
+        assert_eq!(
+            unavailable_text(Kind::Headset, Some("Interfaz compatible ausente"), false),
+            "No detectado"
+        );
+    }
     #[test]
     #[ignore = "Consultas HID reales y render de diagnóstico"]
     fn preview() {

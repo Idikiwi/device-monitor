@@ -343,7 +343,7 @@ fn create_window() -> Result<H, String> {
     unsafe {
         SetProcessDpiAwarenessContext(-4);
         let title = wide("Device Monitor");
-        let class = wide("DeviceMonitorRust066");
+        let class = wide("DeviceMonitorRust067");
         tray::register();
         let instance = GetModuleHandleW(null());
         let wc = Class {

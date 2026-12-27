@@ -35,7 +35,8 @@ La aplicación reúne mouse, audífonos y mando en una sola fila sobre la barra 
 - Minimizar mantiene la franja. Haz clic en ella para abrir la ventana.
 - Con clic derecho en la franja o F10 en la ventana, elige «Franja en pantalla principal» o «Franja en segunda pantalla». Hay una sola franja. Si la barra elegida no está disponible o no tiene espacio, se intenta colocar en la otra. Al reiniciar vuelve a preferir la segunda pantalla. La selección afecta solo a la franja, no a la ventana principal de la aplicación.
 - El clic derecho permite actualizar, mostrar u ocultar la ventana y salir. La X cierra el programa.
-- Cada tres segundos, el programa busca huecos entre los controles de la barra de tareas mediante las posiciones que comunica Windows UI Automation. Prefiere el espacio junto a las notificaciones. No lee los nombres de los botones, no captura la pantalla ni modifica el Explorador. Tras un cambio de tamaño o de aplicaciones, la posición puede tardar unos segundos en ajustarse.
+- El programa usa Windows UI Automation para buscar un espacio junto a las notificaciones al iniciar y tras cambios de ventanas, pantalla o barra de tareas. Agrupa avisos cercanos y deja unos dos segundos entre solicitudes durante una ráfaga. No lee nombres ni contenidos de los controles, no captura la pantalla y no modifica el Explorador.
+- Una comprobación de respaldo busca huecos cada 30 segundos por si Windows omite un aviso. Si falla el registro de eventos, el respaldo se ejecuta cada tres segundos. En el modo «Colocar encima de la barra» se omite la búsqueda de huecos. La visibilidad y el modo de pantalla completa se comprueban también cada dos segundos con la última posición disponible. El intervalo de batería es independiente.
 - Si la barra elegida está ocupada, se intenta usar la otra. Si no hay hueco, la franja se coloca temporalmente encima de la barra. Puedes forzar esta posición con F10 o clic derecho y «Colocar encima de la barra». Cuando ninguna pantalla está disponible, se usa un único icono de respaldo. Pasa el puntero por él para consultar las lecturas. Puede quedar en los iconos ocultos junto al reloj.
 - El diagnóstico de texto funciona sin la franja.
 
@@ -118,7 +119,7 @@ cargo build --locked --release --offline
 
 La prueba opcional de renderizado consulta los dispositivos reales y crea vista.bmp y detalles.bmp en target. Se ejecuta con `cargo test --locked --offline preview -- --ignored`.
 
-La prueba de la franja y del respaldo requiere una sesión de escritorio con el Explorador de Windows. Ejecuta `cargo test --locked --offline --release -- --ignored --test-threads=1`. Abre y cierra su propia ventana, verifica los comandos del menú y simula los mensajes de activación y recuperación del icono sin reiniciar el Explorador.
+La prueba de la franja y del respaldo requiere una sesión de escritorio con el Explorador de Windows. Ejecuta `cargo test --locked --offline --release -- --ignored --test-threads=1`. Abre y cierra su propia ventana, comprueba el registro y la retirada de los avisos de Windows, simula una ráfaga de cambios de pantalla y verifica el menú y la recuperación del icono sin reiniciar el Explorador ni cambiar la resolución.
 
 ## Referencias de protocolos y calibración
 

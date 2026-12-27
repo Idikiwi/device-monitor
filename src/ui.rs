@@ -253,7 +253,7 @@ unsafe extern "system" fn window(h: H, msg: u32, w: usize, l: isize) -> isize {
         match msg {
             tray::CALLBACK => tray::event(h, w, l),
             strip::LAYOUT => strip::layout(),
-            0x113 if w == strip::TIMER => strip::layout(),
+            0x113 if strip::on_timer(w) => {}
             0x0112 if w & 0xfff0 == 0xf020 => {
                 // SC_MINIMIZE. Keep the taskbar button if the shell has no icon.
                 if !tray::hide(h) {
@@ -263,7 +263,15 @@ unsafe extern "system" fn window(h: H, msg: u32, w: usize, l: isize) -> isize {
             0x0005 if w == 1 => {
                 tray::hide(h);
             }
-            m if tray::recreated(m) => tray::sync(h),
+            m if tray::recreated(m) => {
+                strip::changed();
+                tray::sync(h);
+            }
+            // Display, settings and power changes can invalidate either taskbar.
+            0x007e | 0x001a | 0x0218 => {
+                strip::changed();
+                return DefWindowProcW(h, msg, w, l);
+            }
             0x318 if w != 0 => {
                 // WM_PRINTCLIENT
                 let mut r = Rect::default();
@@ -311,6 +319,7 @@ unsafe extern "system" fn window(h: H, msg: u32, w: usize, l: isize) -> isize {
                 _ => {}
             },
             0x02e0 if l != 0 => {
+                strip::changed();
                 set_window_icons(h, Some((w & 0xffff) as u32));
                 let suggested = *(l as *const Rect);
                 let (width, height) = size((w & 0xffff) as u32);
@@ -343,7 +352,7 @@ fn create_window() -> Result<H, String> {
     unsafe {
         SetProcessDpiAwarenessContext(-4);
         let title = wide("Device Monitor");
-        let class = wide("DeviceMonitorRust067");
+        let class = wide("DeviceMonitorRust068");
         tray::register();
         let instance = GetModuleHandleW(null());
         let wc = Class {

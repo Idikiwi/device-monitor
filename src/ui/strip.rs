@@ -1,4 +1,5 @@
 //! A single non-activating popup in an unoccupied section of the taskbar.
+mod events;
 use super::{
     VIEW,
     api::*,
@@ -6,15 +7,14 @@ use super::{
     geometry::{self, GetWindowRect, Placement},
     tray,
 };
+pub use events::{changed, on_timer};
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{self, Receiver, SyncSender},
     thread,
-    time::Duration,
 };
 pub const LAYOUT: u32 = 0x8003;
-pub const TIMER: usize = 2;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Screens {
@@ -42,6 +42,7 @@ thread_local! {
     static ABOVE:Cell<bool>=const{Cell::new(false)};
     static SECONDARY:Cell<bool>=const{Cell::new(true)};
     static UPDATES:RefCell<Option<Receiver<Screens>>>=const{RefCell::new(None)};
+    static REQUESTS:RefCell<Option<SyncSender<()>>>=const{RefCell::new(None)};
 }
 pub fn append_screens(menu: H) {
     let other = SECONDARY.get();
@@ -69,10 +70,14 @@ pub fn append_screens(menu: H) {
 }
 pub fn toggle_above() {
     ABOVE.set(!ABOVE.get());
+    if !ABOVE.get() {
+        changed();
+    }
     layout();
 }
 pub fn select_screen(secondary: bool) {
     SECONDARY.set(secondary);
+    changed();
     layout();
 }
 #[repr(C)]
@@ -229,7 +234,7 @@ pub fn layout() {
 pub fn start(owner: H) {
     OWNER.set(owner);
     unsafe {
-        let name = wide("DeviceMonitorStrip067");
+        let name = wide("DeviceMonitorStrip068");
         let instance = GetModuleHandleW(null());
         let class = Class {
             style: 3,
@@ -266,10 +271,11 @@ pub fn start(owner: H) {
             return;
         }
         PANEL.set(panel);
-        SetTimer(owner, TIMER, 750, null_mut());
     }
     let (tx, rx) = mpsc::sync_channel(1);
+    let (request, work) = mpsc::sync_channel(1);
     UPDATES.with_borrow_mut(|u| *u = Some(rx));
+    REQUESTS.with_borrow_mut(|s| *s = Some(request));
     let hwnd = owner as usize;
     let _ = thread::Builder::new()
         .name("Barra de tareas".into())
@@ -277,7 +283,7 @@ pub fn start(owner: H) {
             let Some(com) = geometry::Apartment::init() else {
                 return;
             };
-            loop {
+            while work.recv().is_ok() {
                 let placement = Screens {
                     primary: geometry::locate(&com, false),
                     secondary: geometry::locate(&com, true),
@@ -288,21 +294,24 @@ pub fn start(owner: H) {
                 unsafe {
                     PostMessageW(hwnd as H, LAYOUT, 0, 0);
                 }
-                thread::sleep(Duration::from_secs(3));
             }
         });
+    events::start(owner);
 }
 pub fn stop() {
+    events::stop();
+    REQUESTS.with_borrow_mut(|s| *s = None);
     UPDATES.with_borrow_mut(|u| *u = None);
     let panel = PANEL.replace(null_mut());
     if !panel.is_null() {
         unsafe {
-            KillTimer(OWNER.get(), TIMER);
             DestroyWindow(panel);
         }
     }
     POS.set(Screens::default());
     OWNER.set(null_mut());
+    ABOVE.set(false);
+    SECONDARY.set(true);
 }
 unsafe extern "system" fn procedure(h: H, msg: u32, w: usize, l: isize) -> isize {
     unsafe {
@@ -333,6 +342,7 @@ unsafe extern "system" fn procedure(h: H, msg: u32, w: usize, l: isize) -> isize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     #[test]
     fn single_screen_fallback() {
         let p = Placement {
@@ -373,6 +383,7 @@ mod tests {
         unsafe {
             ShowWindow(h, 4);
             start(h);
+            assert_eq!(events::active_hooks(), 3);
             let mut msg = Msg::default();
             for _ in 0..100 {
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, 1) != 0 {
@@ -391,6 +402,24 @@ mod tests {
             let screens = POS.get();
             let active = screens.usable(true, |p| target(p).is_some()).unwrap();
             assert_eq!(r, active.area);
+            // A burst of display changes must trigger a fresh worker result
+            // well before the periodic fallback, even after clearing the cache.
+            POS.set(Screens::default());
+            for _ in 0..10 {
+                SendMessageW(h, 0x007e, 32, 0);
+            }
+            for _ in 0..100 {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, 1) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                if POS.get().usable(true, |p| target(p).is_some()).is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(POS.get().usable(true, |p| target(p).is_some()).is_some());
+            let screens = POS.get();
+            let active = screens.usable(true, |p| target(p).is_some()).unwrap();
             toggle_above();
             assert_ne!(GetWindowRect(panel, &mut r), 0);
             assert!(r.bottom <= active.bounds.top);
@@ -413,6 +442,7 @@ mod tests {
             SendMessageW(panel, 0x202, 0, 0);
             assert_ne!(IsWindowVisible(h), 0);
             stop();
+            assert_eq!(events::active_hooks(), 0);
             assert!(!visible());
         }
     }

@@ -1,0 +1,11 @@
+[package]
+name = "device-monitor"
+version = "0.6.6"
+edition = "2024"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

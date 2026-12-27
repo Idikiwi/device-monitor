@@ -1,0 +1,419 @@
+//! A single non-activating popup in an unoccupied section of the taskbar.
+use super::{
+    VIEW,
+    api::*,
+    draw,
+    geometry::{self, GetWindowRect, Placement},
+    tray,
+};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
+pub const LAYOUT: u32 = 0x8003;
+pub const TIMER: usize = 2;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Screens {
+    primary: Option<Placement>,
+    secondary: Option<Placement>,
+}
+impl Screens {
+    fn usable(
+        self,
+        secondary: bool,
+        mut valid: impl FnMut(Placement) -> bool,
+    ) -> Option<Placement> {
+        let order = if secondary {
+            [self.secondary, self.primary]
+        } else {
+            [self.primary, self.secondary]
+        };
+        order.into_iter().flatten().find(|p| valid(*p))
+    }
+}
+thread_local! {
+    static PANEL:Cell<H>=const{Cell::new(null_mut())};
+    static OWNER:Cell<H>=const{Cell::new(null_mut())};
+    static POS:Cell<Screens>=Cell::new(Screens::default());
+    static ABOVE:Cell<bool>=const{Cell::new(false)};
+    static SECONDARY:Cell<bool>=const{Cell::new(true)};
+    static UPDATES:RefCell<Option<Receiver<Screens>>>=const{RefCell::new(None)};
+}
+pub fn append_screens(menu: H) {
+    let other = SECONDARY.get();
+    unsafe {
+        AppendMenuW(menu, 0x800, 0, null());
+        AppendMenuW(
+            menu,
+            if other { 0 } else { 8 },
+            31,
+            wide("Franja en pantalla principal").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            if other { 8 } else { 0 },
+            32,
+            wide("Franja en segunda pantalla").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            if ABOVE.get() { 8 } else { 0 },
+            33,
+            wide("Colocar encima de la barra").as_ptr(),
+        );
+    }
+}
+pub fn toggle_above() {
+    ABOVE.set(!ABOVE.get());
+    layout();
+}
+pub fn select_screen(secondary: bool) {
+    SECONDARY.set(secondary);
+    layout();
+}
+#[repr(C)]
+#[derive(Default)]
+struct Monitor {
+    size: u32,
+    screen: Rect,
+    work: Rect,
+    flags: u32,
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetForegroundWindow() -> H;
+    fn MonitorFromWindow(h: H, flags: u32) -> H;
+    fn GetMonitorInfoW(m: H, info: *mut Monitor) -> i32;
+    fn IsWindowVisible(h: H) -> i32;
+    fn IsIconic(h: H) -> i32;
+    fn DestroyWindow(h: H) -> i32;
+    fn GetClassNameW(h: H, s: *mut u16, n: i32) -> i32;
+}
+fn fullscreen(bar: H, screen: Rect) -> bool {
+    unsafe {
+        let f = GetForegroundWindow();
+        if f.is_null() || f == bar {
+            return false;
+        }
+        let mut r = Rect::default();
+        if GetWindowRect(f, &mut r) == 0
+            || r.left > screen.left
+            || r.top > screen.top
+            || r.right < screen.right
+            || r.bottom < screen.bottom
+        {
+            return false;
+        }
+        let mut name = [0; 64];
+        let n = GetClassNameW(f, name.as_mut_ptr(), 64);
+        !matches!(
+            String::from_utf16_lossy(&name[..n as usize]).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
+    }
+}
+
+fn target(pos: Placement) -> Option<Rect> {
+    unsafe {
+        let bar = pos.bar as H;
+        let mut current = Rect::default();
+        let mut monitor = Monitor {
+            size: size_of::<Monitor>() as u32,
+            ..Monitor::default()
+        };
+        if IsWindowVisible(bar) == 0
+            || GetWindowRect(bar, &mut current) == 0
+            || current != pos.bounds
+            || GetMonitorInfoW(MonitorFromWindow(bar, 0), &mut monitor) == 0
+        {
+            return None;
+        }
+        let s = monitor.screen;
+        let r = pos.area;
+        if current.top < s.top
+            || current.bottom > s.bottom
+            || r.left < s.left
+            || r.right > s.right
+            || r.top < s.top
+            || r.bottom > s.bottom
+            || fullscreen(bar, s)
+        {
+            return None;
+        }
+        Some(r)
+    }
+}
+pub fn visible() -> bool {
+    let panel = PANEL.get();
+    !panel.is_null() && unsafe { IsWindowVisible(panel) != 0 && IsIconic(panel) == 0 }
+}
+pub fn redraw() {
+    let panel = PANEL.get();
+    if !panel.is_null() {
+        unsafe {
+            InvalidateRect(panel, null(), 0);
+        }
+    }
+}
+pub fn layout() {
+    let panel = PANEL.get();
+    if panel.is_null() {
+        return;
+    }
+    let mut fresh = false;
+    UPDATES.with_borrow(|updates| {
+        if let Some(rx) = updates {
+            while let Ok(pos) = rx.try_recv() {
+                fresh = true;
+                POS.set(pos)
+            }
+        }
+    });
+    let shown = visible();
+    let preferred = SECONDARY.get();
+    let inline = if ABOVE.get() {
+        None
+    } else {
+        POS.get().usable(preferred, |p| target(p).is_some())
+    };
+    // If UI Automation cannot find a gap, keep the group above the taskbar.
+    let placement = inline.or_else(|| {
+        [preferred, !preferred]
+            .into_iter()
+            .filter_map(geometry::above)
+            .find(|p| target(*p).is_some())
+    });
+    unsafe {
+        if let Some(pos) = placement {
+            let r = pos.area;
+            if IsIconic(panel) != 0 {
+                ShowWindow(panel, 4);
+            }
+            let mut old = Rect::default();
+            GetWindowRect(panel, &mut old);
+            // Explorer can move ahead of the strip without moving the bar.
+            // Reassert topmost on each geometry update without taking focus.
+            if !shown || old != r || fresh || GetForegroundWindow() == pos.bar as H {
+                // HWND_TOPMOST with SWP_NOACTIVATE | SWP_SHOWWINDOW
+                SetWindowPos(
+                    panel,
+                    -1isize as H,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    0x250,
+                );
+                if old != r {
+                    redraw();
+                }
+            }
+        } else if shown {
+            ShowWindow(panel, 0);
+        }
+    }
+    if shown != visible() {
+        if visible() {
+            tray::remove(OWNER.get());
+            redraw()
+        } else {
+            tray::sync(OWNER.get())
+        }
+    }
+}
+
+pub fn start(owner: H) {
+    OWNER.set(owner);
+    unsafe {
+        let name = wide("DeviceMonitorStrip066");
+        let instance = GetModuleHandleW(null());
+        let class = Class {
+            style: 3,
+            proc: procedure,
+            cls: 0,
+            wnd: 0,
+            instance,
+            icon: null_mut(),
+            cursor: LoadCursorW(null_mut(), 32649),
+            background: null_mut(),
+            menu: null(),
+            name: name.as_ptr(),
+        };
+        if RegisterClassW(&class) == 0 {
+            return;
+        }
+        // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP. Independent of
+        // Explorer and the main window so minimizing it keeps the strip visible.
+        let panel = CreateWindowExW(
+            0x08000080,
+            name.as_ptr(),
+            wide("Device Monitor · Baterías").as_ptr(),
+            0x80000000,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            instance,
+            null_mut(),
+        );
+        if panel.is_null() {
+            return;
+        }
+        PANEL.set(panel);
+        SetTimer(owner, TIMER, 750, null_mut());
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    UPDATES.with_borrow_mut(|u| *u = Some(rx));
+    let hwnd = owner as usize;
+    let _ = thread::Builder::new()
+        .name("Barra de tareas".into())
+        .spawn(move || {
+            let Some(com) = geometry::Apartment::init() else {
+                return;
+            };
+            loop {
+                let placement = Screens {
+                    primary: geometry::locate(&com, false),
+                    secondary: geometry::locate(&com, true),
+                };
+                if tx.send(placement).is_err() {
+                    break;
+                }
+                unsafe {
+                    PostMessageW(hwnd as H, LAYOUT, 0, 0);
+                }
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+}
+pub fn stop() {
+    UPDATES.with_borrow_mut(|u| *u = None);
+    let panel = PANEL.replace(null_mut());
+    if !panel.is_null() {
+        unsafe {
+            KillTimer(OWNER.get(), TIMER);
+            DestroyWindow(panel);
+        }
+    }
+    POS.set(Screens::default());
+    OWNER.set(null_mut());
+}
+unsafe extern "system" fn procedure(h: H, msg: u32, w: usize, l: isize) -> isize {
+    unsafe {
+        match msg {
+            0xf => {
+                let mut ps = Paint::default();
+                let dc = BeginPaint(h, &mut ps);
+                let mut r = Rect::default();
+                GetClientRect(h, &mut r);
+                if !dc.is_null() && r.right > 0 && r.bottom > 0 {
+                    VIEW.with_borrow(|v| draw::render_strip(dc, r, v));
+                }
+                EndPaint(h, &ps);
+            }
+            0x14 => return 1,
+            0x21 => return 3, // MA_NOACTIVATE
+            0x202 => tray::show(OWNER.get()),
+            0x205 => tray::context(OWNER.get(), Point { x: -1, y: -1 }),
+            0x10 => {
+                PostMessageW(OWNER.get(), 0x10, 0, 0);
+            }
+            _ => return DefWindowProcW(h, msg, w, l),
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn single_screen_fallback() {
+        let p = Placement {
+            bar: 1,
+            bounds: Rect::default(),
+            area: Rect::default(),
+        };
+        let mut screens = Screens {
+            primary: Some(p),
+            secondary: None,
+        };
+        assert_eq!(screens.usable(true, |_| true).unwrap().bar, 1);
+        screens.secondary = Some(Placement { bar: 2, ..p });
+        assert_eq!(screens.usable(true, |_| true).unwrap().bar, 2);
+        assert_eq!(screens.usable(false, |_| true).unwrap().bar, 1);
+        assert_eq!(screens.usable(true, |p| p.bar != 2).unwrap().bar, 1);
+        assert_eq!(screens.usable(false, |p| p.bar != 1).unwrap().bar, 2);
+        assert!(screens.usable(true, |_| false).is_none());
+    }
+    #[test]
+    #[ignore = "Requiere una barra de tareas visible con espacio libre"]
+    fn grouped_taskbar() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn PeekMessageW(msg: *mut Msg, h: H, first: u32, last: u32, flags: u32) -> i32;
+            fn SendMessageW(h: H, msg: u32, w: usize, l: isize) -> isize;
+        }
+        let h = super::super::create_window().unwrap();
+        struct Cleanup(H);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        let _guard = Cleanup(h);
+        unsafe {
+            ShowWindow(h, 4);
+            start(h);
+            let mut msg = Msg::default();
+            for _ in 0..100 {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, 1) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                if visible() && POS.get().usable(true, |p| target(p).is_some()).is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            println!("Taskbar placement: {:?}", POS.get());
+            assert!(visible());
+            let panel = PANEL.get();
+            let mut r = Rect::default();
+            assert_ne!(GetWindowRect(panel, &mut r), 0);
+            let screens = POS.get();
+            let active = screens.usable(true, |p| target(p).is_some()).unwrap();
+            assert_eq!(r, active.area);
+            toggle_above();
+            assert_ne!(GetWindowRect(panel, &mut r), 0);
+            assert!(r.bottom <= active.bounds.top);
+            toggle_above();
+            assert_ne!(GetWindowRect(panel, &mut r), 0);
+            assert_eq!(r, active.area);
+            if let (Some(first), Some(second)) = (screens.primary, screens.secondary) {
+                assert_ne!(first.bar, second.bar);
+                assert_eq!(r, second.area);
+                select_screen(false);
+                assert_ne!(GetWindowRect(panel, &mut r), 0);
+                assert_eq!(r, first.area);
+                select_screen(true);
+                assert_ne!(GetWindowRect(panel, &mut r), 0);
+                assert_eq!(r, second.area);
+            }
+            SendMessageW(h, 0x112, 0xf020, 0);
+            assert_eq!(IsWindowVisible(h), 0);
+            assert!(visible());
+            SendMessageW(panel, 0x202, 0, 0);
+            assert_ne!(IsWindowVisible(h), 0);
+            stop();
+            assert!(!visible());
+        }
+    }
+}

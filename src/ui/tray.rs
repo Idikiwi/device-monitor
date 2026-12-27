@@ -121,8 +121,7 @@ fn tooltip(v: &View, i: usize) -> String {
 }
 
 fn publish(h: H) -> bool {
-    if strip::visible() {
-        strip::redraw();
+    if strip::visible() && strip::redraw() {
         return true;
     }
     let mut data = Notify::new(h);
@@ -230,6 +229,7 @@ pub(super) fn context(h: H, mut point: Point) {
         match selected {
             31 | 32 => strip::select_screen(selected == 32),
             33 => strip::toggle_above(),
+            34 => strip::toggle_transparency(),
             1 if visible => {
                 hide(h);
             }
@@ -311,10 +311,10 @@ mod tests {
             let menu = make_menu(false);
             assert!(!menu.is_null());
             let count = GetMenuItemCount(menu);
-            let ids = [4, 5, 7, 8, 9, 11].map(|pos| GetMenuItemID(menu, pos));
+            let ids = [4, 5, 7, 8, 9, 10, 12].map(|pos| GetMenuItemID(menu, pos));
             DestroyMenu(menu);
-            assert_eq!(count, 12);
-            assert_eq!(ids, [1, 2, 31, 32, 33, 3]);
+            assert_eq!(count, 13);
+            assert_eq!(ids, [1, 2, 31, 32, 33, 34, 3]);
             SendMessageW(h, CALLBACK, 0, 0x10400);
             assert_ne!(IsWindowVisible(h), 0);
             remove(h);

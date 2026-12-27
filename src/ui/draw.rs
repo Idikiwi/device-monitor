@@ -198,8 +198,8 @@ impl Canvas {
             }
         }
     }
-    fn strip(&self, v: &View, x: i32, y: i32) {
-        self.rect([x, y, geometry::WIDTH, geometry::HEIGHT], 0, 0x161a22);
+    fn strip(&self, v: &View, x: i32, y: i32, background: u32) {
+        self.rect([x, y, geometry::WIDTH, geometry::HEIGHT], 0, background);
         for (i, c) in badge::COLORS.iter().enumerate() {
             let slot = x + i as i32 * 78;
             let data = badge::reading(v, i);
@@ -213,7 +213,7 @@ impl Canvas {
             match i {
                 0 => {
                     self.rect([ix + 4, iy, 13, 20], 7, color);
-                    self.rect([ix + 6, iy + 2, 9, 16], 5, 0x161a22);
+                    self.rect([ix + 6, iy + 2, 9, 16], 5, background);
                     self.rect([ix + 9, iy + 4, 3, 5], 1, color);
                 }
                 1 => {
@@ -291,7 +291,7 @@ impl Canvas {
         self.text([22, 365, 310, 32], "Barra de tareas", 17, true, TEXT, false);
         self.text([276, 366, 182, 32], "Vista previa", 14, false, DIM, true);
         self.rect([20, 402, 440, 48], 12, 0x161a22);
-        self.strip(v, (WIDTH - geometry::WIDTH) / 2, 408);
+        self.strip(v, (WIDTH - geometry::WIDTH) / 2, 408, 0x161a22);
         self.text(
             [22, 460, 228, 32],
             "≈  Porcentaje estimado",
@@ -397,11 +397,11 @@ fn bar(p: u8) -> i32 {
 }
 
 pub fn render(dst: H, r: Rect, v: &View) {
-    surface(dst, r, WIDTH, HEIGHT, |canvas| canvas.dashboard(v))
+    surface(dst, r, WIDTH, HEIGHT, |canvas| canvas.dashboard(v));
 }
-pub fn render_strip(dst: H, r: Rect, v: &View) {
+pub fn render_strip(dst: H, r: Rect, v: &View, background: u32) -> bool {
     surface(dst, r, geometry::WIDTH, geometry::HEIGHT, |canvas| {
-        canvas.strip(v, 0, 0)
+        canvas.strip(v, 0, 0, background)
     })
 }
 // Keep extra detail for the tiny strip and high-DPI dashboards.
@@ -413,9 +413,9 @@ fn surface_scale(width: i32, height: i32, w: i32, h: i32) -> i32 {
     }
 }
 
-fn surface(dst: H, r: Rect, width: i32, height: i32, paint: impl FnOnce(Canvas)) {
+fn surface(dst: H, r: Rect, width: i32, height: i32, paint: impl FnOnce(Canvas)) -> bool {
     if r.right <= 0 || r.bottom <= 0 {
-        return;
+        return false;
     }
     let scale = surface_scale(width, height, r.right, r.bottom);
     let (src_w, src_h) = (width * scale, height * scale);
@@ -424,19 +424,24 @@ fn surface(dst: H, r: Rect, width: i32, height: i32, paint: impl FnOnce(Canvas))
     unsafe {
         let dc = CreateCompatibleDC(dst);
         if dc.is_null() {
-            return;
+            return false;
         }
         let bitmap = CreateCompatibleBitmap(dst, src_w, src_h);
         if bitmap.is_null() {
             DeleteDC(dc);
-            return;
+            return false;
         }
         let prev = SelectObject(dc, bitmap);
+        if prev.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return false;
+        }
         let pen = SelectObject(dc, GetStockObject(8));
         SetBkMode(dc, 1);
         paint(Canvas(dc, scale));
         let old = SetStretchBltMode(dst, 4);
-        StretchBlt(
+        let copied = StretchBlt(
             dst, 0, 0, r.right, r.bottom, dc, 0, 0, src_w, src_h, 0x00cc0020,
         );
         SetStretchBltMode(dst, old);
@@ -444,6 +449,7 @@ fn surface(dst: H, r: Rect, width: i32, height: i32, paint: impl FnOnce(Canvas))
         SelectObject(dc, prev);
         DeleteObject(bitmap);
         DeleteDC(dc);
+        copied != 0
     }
 }
 #[cfg(test)]

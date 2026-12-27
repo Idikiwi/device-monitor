@@ -171,6 +171,7 @@ fn settings(h: H) {
         match selected {
             31 | 32 => strip::select_screen(selected == 32),
             33 => strip::toggle_above(),
+            34 => strip::toggle_transparency(),
             11 => VIEW.with_borrow_mut(|v| v.details = !v.details),
             12 => {
                 VIEW.with_borrow_mut(|v| v.passive_bt = !passive);
@@ -352,7 +353,7 @@ fn create_window() -> Result<H, String> {
     unsafe {
         SetProcessDpiAwarenessContext(-4);
         let title = wide("Device Monitor");
-        let class = wide("DeviceMonitorRust068");
+        let class = wide("DeviceMonitorRust069");
         tray::register();
         let instance = GetModuleHandleW(null());
         let wc = Class {

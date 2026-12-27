@@ -1,9 +1,9 @@
 //! A single non-activating popup in an unoccupied section of the taskbar.
 mod events;
+mod layer;
 use super::{
     VIEW,
     api::*,
-    draw,
     geometry::{self, GetWindowRect, Placement},
     tray,
 };
@@ -40,6 +40,7 @@ thread_local! {
     static OWNER:Cell<H>=const{Cell::new(null_mut())};
     static POS:Cell<Screens>=Cell::new(Screens::default());
     static ABOVE:Cell<bool>=const{Cell::new(false)};
+    static TRANSPARENT:Cell<bool>=const{Cell::new(true)};
     static SECONDARY:Cell<bool>=const{Cell::new(true)};
     static UPDATES:RefCell<Option<Receiver<Screens>>>=const{RefCell::new(None)};
     static REQUESTS:RefCell<Option<SyncSender<()>>>=const{RefCell::new(None)};
@@ -66,7 +67,17 @@ pub fn append_screens(menu: H) {
             33,
             wide("Colocar encima de la barra").as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            if TRANSPARENT.get() { 8 } else { 0 },
+            34,
+            wide("Fondo transparente").as_ptr(),
+        );
     }
+}
+pub fn toggle_transparency() {
+    TRANSPARENT.set(!TRANSPARENT.get());
+    tray::sync(OWNER.get());
 }
 pub fn toggle_above() {
     ABOVE.set(!ABOVE.get());
@@ -156,13 +167,25 @@ pub fn visible() -> bool {
     let panel = PANEL.get();
     !panel.is_null() && unsafe { IsWindowVisible(panel) != 0 && IsIconic(panel) == 0 }
 }
-pub fn redraw() {
+pub fn redraw() -> bool {
     let panel = PANEL.get();
-    if !panel.is_null() {
-        unsafe {
-            InvalidateRect(panel, null(), 0);
-        }
+    if panel.is_null() {
+        return false;
     }
+    let mut r = Rect::default();
+    let frame = if unsafe { GetClientRect(panel, &mut r) } != 0 {
+        VIEW.with_borrow(|v| layer::Frame::paint(r, v, TRANSPARENT.get()))
+    } else {
+        None
+    };
+    // Release the view borrow before a call that can dispatch window messages.
+    if frame.is_some_and(|f| f.present(panel)) {
+        return true;
+    }
+    unsafe {
+        ShowWindow(panel, 0);
+    }
+    false
 }
 pub fn layout() {
     let panel = PANEL.get();
@@ -213,7 +236,7 @@ pub fn layout() {
                     r.bottom - r.top,
                     0x250,
                 );
-                if old != r {
+                if !shown || old != r {
                     redraw();
                 }
             }
@@ -224,7 +247,6 @@ pub fn layout() {
     if shown != visible() {
         if visible() {
             tray::remove(OWNER.get());
-            redraw()
         } else {
             tray::sync(OWNER.get())
         }
@@ -234,7 +256,7 @@ pub fn layout() {
 pub fn start(owner: H) {
     OWNER.set(owner);
     unsafe {
-        let name = wide("DeviceMonitorStrip068");
+        let name = wide("DeviceMonitorStrip069");
         let instance = GetModuleHandleW(null());
         let class = Class {
             style: 3,
@@ -251,10 +273,10 @@ pub fn start(owner: H) {
         if RegisterClassW(&class) == 0 {
             return;
         }
-        // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP. Independent of
+        // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED, WS_POPUP. Independent of
         // Explorer and the main window so minimizing it keeps the strip visible.
         let panel = CreateWindowExW(
-            0x08000080,
+            0x08080080,
             name.as_ptr(),
             wide("Device Monitor · Baterías").as_ptr(),
             0x80000000,
@@ -311,21 +333,13 @@ pub fn stop() {
     POS.set(Screens::default());
     OWNER.set(null_mut());
     ABOVE.set(false);
+    TRANSPARENT.set(true);
     SECONDARY.set(true);
 }
 unsafe extern "system" fn procedure(h: H, msg: u32, w: usize, l: isize) -> isize {
     unsafe {
         match msg {
-            0xf => {
-                let mut ps = Paint::default();
-                let dc = BeginPaint(h, &mut ps);
-                let mut r = Rect::default();
-                GetClientRect(h, &mut r);
-                if !dc.is_null() && r.right > 0 && r.bottom > 0 {
-                    VIEW.with_borrow(|v| draw::render_strip(dc, r, v));
-                }
-                EndPaint(h, &ps);
-            }
+            // Windows retains the last per-pixel image sent by UpdateLayeredWindow.
             0x14 => return 1,
             0x21 => return 3, // MA_NOACTIVATE
             0x202 => tray::show(OWNER.get()),
@@ -369,6 +383,12 @@ mod tests {
         unsafe extern "system" {
             fn PeekMessageW(msg: *mut Msg, h: H, first: u32, last: u32, flags: u32) -> i32;
             fn SendMessageW(h: H, msg: u32, w: usize, l: isize) -> isize;
+            fn WindowFromPoint(point: Point) -> H;
+            fn GetGuiResources(process: H, flags: u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> H;
         }
         let h = super::super::create_window().unwrap();
         struct Cleanup(H);
@@ -402,6 +422,29 @@ mod tests {
             let screens = POS.get();
             let active = screens.usable(true, |p| target(p).is_some()).unwrap();
             assert_eq!(r, active.area);
+            assert!(TRANSPARENT.get() && redraw());
+            let inside = Point {
+                x: r.left + 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            let corner = Point {
+                x: r.left,
+                y: r.top,
+            };
+            assert_eq!(WindowFromPoint(inside), panel);
+            assert_ne!(WindowFromPoint(corner), panel);
+            toggle_transparency();
+            assert!(!TRANSPARENT.get() && visible());
+            assert_eq!(WindowFromPoint(corner), panel);
+            toggle_transparency();
+            assert!(TRANSPARENT.get() && visible());
+            let before = GetGuiResources(GetCurrentProcess(), 0);
+            for _ in 0..200 {
+                assert!(redraw());
+            }
+            let after = GetGuiResources(GetCurrentProcess(), 0);
+            println!("GDI objects across 200 strip redraws: {before} -> {after}");
+            assert!(before > 0 && after <= before + 1);
             // A burst of display changes must trigger a fresh worker result
             // well before the periodic fallback, even after clearing the cache.
             POS.set(Screens::default());
